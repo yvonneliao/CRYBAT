@@ -16,7 +16,6 @@ permissions:
   statuses: write
   pages: read
   id-token: write
-  projects: write
 
 jobs:
   sync:
@@ -177,4 +176,8 @@ jobs:
                 core.info(`Card already in column ${targetColumnName}`);
               } else {
                 await moveCard(cardEntry.card.id, targetCol.id);
-                core.info(`Moved card
+                core.info(`Moved card for ${subjectType} #${number} to ${targetColumnName}`);
+              }
+            } else {
+              core.info('No target column determined for this event — no move performed.');
+            }
