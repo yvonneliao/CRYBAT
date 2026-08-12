@@ -20,164 +20,173 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    env:
+      PROJECT_NAME: '2D Game — 13d Sprint'
     steps:
-      - name: Project automation script
-        uses: actions/github-script@v7
+      - name: Use Node 24
+        uses: actions/setup-node@v4
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            // Configuration: change PROJECT_NAME if you want a different project title
-            const PROJECT_NAME = process.env.PROJECT_NAME || '2D Game — 13d Sprint';
-            const COLUMN_NAMES = {
-              backlog: 'Backlog',
-              ready: 'Ready',
-              in_progress: 'In progress',
-              review: 'Review / QA',
-              blocked: 'Blocked',
-              done: 'Done'
-            };
+          node-version: '24'
 
-            const LABEL_TO_COLUMN = {
-              'ready': COLUMN_NAMES.ready,
-              'blocked': COLUMN_NAMES.blocked,
-              'ready-for-review': COLUMN_NAMES.review,
-              'in-progress': COLUMN_NAMES.in_progress
-            };
+      - name: Install octokit
+        run: |
+          npm init -y
+          npm install @octokit/rest@19 --no-audit --no-fund
 
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
+      - name: Run project automation (Node script)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PROJECT_NAME: ${{ env.PROJECT_NAME }}
+        run: |
+          cat > project-automation.js <<'EOF'
+          const fs = require('fs');
+          const { Octokit } = require('@octokit/rest');
 
-            async function findOrCreateProject(name) {
-              const projects = await github.rest.projects.listForRepo({ owner, repo, per_page: 100 });
-              let proj = projects.data.find(p => p.name === name);
-              if (proj) return proj;
-              const created = await github.rest.projects.createForRepo({ owner, repo, name, body: 'Repo project managed by automation' });
-              return created.data;
-            }
+          (async () => {
+            try {
+              const token = process.env.GITHUB_TOKEN;
+              if (!token) throw new Error('GITHUB_TOKEN is not set');
+              const octokit = new Octokit({ auth: token });
 
-            async function ensureColumns(project_id) {
-              const cols = await github.rest.projects.listColumns({ project_id, per_page: 100 });
-              const existing = {};
-              for (const c of cols.data) existing[c.name] = c;
+              const PROJECT_NAME = process.env.PROJECT_NAME || '2D Game — 13d Sprint';
+              const COLUMN_NAMES = {
+                backlog: 'Backlog',
+                ready: 'Ready',
+                in_progress: 'In progress',
+                review: 'Review / QA',
+                blocked: 'Blocked',
+                done: 'Done'
+              };
+              const LABEL_TO_COLUMN = {
+                'ready': COLUMN_NAMES.ready,
+                'blocked': COLUMN_NAMES.blocked,
+                'ready-for-review': COLUMN_NAMES.review,
+                'in-progress': COLUMN_NAMES.in_progress
+              };
 
-              for (const key of Object.keys(COLUMN_NAMES)) {
-                const name = COLUMN_NAMES[key];
-                if (!existing[name]) {
-                  const created = await github.rest.projects.createColumn({ project_id, name });
-                  existing[name] = created.data;
-                }
+              const [owner, repo] = process.env.GITHUB_REPOSITORY.split('/');
+              const payload = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+
+              async function findOrCreateProject(name) {
+                const projects = await octokit.rest.projects.listForRepo({ owner, repo, per_page: 100 });
+                const found = projects.data.find(p => p.name === name);
+                if (found) return found;
+                const created = await octokit.rest.projects.createForRepo({ owner, repo, name, body: 'Repo project managed by automation' });
+                return created.data;
               }
-              return existing; // map name->column object
-            }
 
-            async function findCardForContent(columnsMap, contentUrl, contentId) {
-              // Search all columns' cards for a card whose content_url matches
-              for (const colName of Object.keys(columnsMap)) {
-                const col = columnsMap[colName];
-                const cards = await github.rest.projects.listCards({ column_id: col.id, per_page: 100 });
-                for (const card of cards.data) {
-                  if (card.content_url) {
-                    if (contentUrl && card.content_url === contentUrl) return { card, column: col };
-                    if (contentId && card.content_id === contentId) return { card, column: col };
+              async function ensureColumns(project_id) {
+                const cols = await octokit.rest.projects.listColumns({ project_id, per_page: 100 });
+                const existing = {};
+                for (const c of cols.data) existing[c.name] = c;
+                for (const key of Object.keys(COLUMN_NAMES)) {
+                  const name = COLUMN_NAMES[key];
+                  if (!existing[name]) {
+                    const created = await octokit.rest.projects.createColumn({ project_id, name });
+                    existing[name] = created.data;
                   }
                 }
+                return existing; // map name->column object
               }
-              return null;
-            }
 
-            async function createCard(columnsMap, columnName, contentId, contentType) {
-              const col = columnsMap[columnName];
-              if (!col) throw new Error('Column ' + columnName + ' not found');
-              // content_type must be 'Issue' or 'PullRequest'
-              const res = await github.rest.projects.createCard({ column_id: col.id, content_id: contentId, content_type: contentType });
-              return res.data;
-            }
-
-            async function moveCard(cardId, columnId) {
-              await github.rest.projects.moveCard({ card_id: cardId, column_id: columnId, position: 'top' });
-            }
-
-            // Determine event subject
-            const payload = context.payload;
-            let isPullRequest = false;
-            let number = null;
-            let contentId = null;
-            let contentUrl = null;
-            let subjectType = null; // 'Issue' or 'PullRequest'
-
-            if (payload.issue) {
-              number = payload.issue.number;
-              contentId = payload.issue.id;
-              contentUrl = payload.issue.url; // API URL to the issue
-              subjectType = 'Issue';
-            } else if (payload.pull_request) {
-              number = payload.pull_request.number;
-              contentId = payload.pull_request.id;
-              contentUrl = payload.pull_request.url;
-              subjectType = 'PullRequest';
-              isPullRequest = true;
-            } else {
-              // nothing to do
-              core.info('No issue or pull_request in payload — exiting');
-              return;
-            }
-
-            // Build project and columns
-            const project = await findOrCreateProject(PROJECT_NAME);
-            const columnsMap = await ensureColumns(project.id);
-
-            // Find or create a card for this content (create in Backlog by default)
-            let cardEntry = await findCardForContent(columnsMap, contentUrl, contentId);
-            if (!cardEntry) {
-              // create a card in Backlog
-              const backlogCol = columnsMap[COLUMN_NAMES.backlog] || columnsMap['Backlog'];
-              if (!backlogCol) throw new Error('Backlog column missing');
-              const createdCard = await github.rest.projects.createCard({ column_id: backlogCol.id, content_id: contentId, content_type: subjectType });
-              cardEntry = { card: createdCard.data, column: backlogCol };
-              core.info(`Created card in Backlog for ${subjectType} #${number}`);
-            }
-
-            // Decide target column based on event
-            let targetColumnName = null;
-            const ev = context.eventName;
-            const action = payload.action;
-
-            if (ev === 'issues') {
-              if (action === 'assigned') targetColumnName = COLUMN_NAMES.in_progress;
-              else if (action === 'labeled') {
-                const labelName = payload.label && payload.label.name;
-                if (labelName && LABEL_TO_COLUMN[labelName]) targetColumnName = LABEL_TO_COLUMN[labelName];
-              } else if (action === 'unlabeled') {
-                // if unlabeled, no automatic move
-              } else if (action === 'opened') {
-                // If new issue is opened and has a label that maps, move; otherwise leave in Backlog
-                const labels = (payload.issue.labels || []).map(l => (typeof l === 'string') ? l : l.name);
-                for (const l of labels) {
-                  if (LABEL_TO_COLUMN[l]) { targetColumnName = LABEL_TO_COLUMN[l]; break; }
+              async function findCardForContent(columnsMap, contentUrl, contentId) {
+                for (const colName of Object.keys(columnsMap)) {
+                  const col = columnsMap[colName];
+                  const res = await octokit.rest.projects.listCards({ column_id: col.id, per_page: 100 });
+                  for (const card of res.data) {
+                    if (card.content_url) {
+                      if (contentUrl && card.content_url === contentUrl) return { card, column: col };
+                      if (contentId && card.content_id === contentId) return { card, column: col };
+                    }
+                  }
                 }
-              } else if (action === 'closed') {
-                targetColumnName = COLUMN_NAMES.done;
+                return null;
               }
-            } else if (ev === 'pull_request') {
-              if (action === 'opened') targetColumnName = COLUMN_NAMES.review;
-              else if (action === 'closed') {
-                if (payload.pull_request.merged) targetColumnName = COLUMN_NAMES.done;
-              } else if (action === 'labeled') {
-                const labelName = payload.label && payload.label.name;
-                if (labelName && LABEL_TO_COLUMN[labelName]) targetColumnName = LABEL_TO_COLUMN[labelName];
-              }
-            }
 
-            if (targetColumnName) {
-              const targetCol = columnsMap[targetColumnName] || columnsMap[targetColumnName];
-              if (!targetCol) throw new Error('Target column not found: ' + targetColumnName);
-              // Move card if it's not already in the target column
-              if (cardEntry.column && cardEntry.column.id === targetCol.id) {
-                core.info(`Card already in column ${targetColumnName}`);
-              } else {
-                await moveCard(cardEntry.card.id, targetCol.id);
-                core.info(`Moved card for ${subjectType} #${number} to ${targetColumnName}`);
+              async function moveCard(cardId, columnId) {
+                await octokit.rest.projects.moveCard({ card_id: cardId, column_id: columnId, position: 'top' });
               }
-            } else {
-              core.info('No target column determined for this event — no move performed.');
+
+              // Determine subject (Issue or PullRequest)
+              let number = null;
+              let contentId = null;
+              let contentUrl = null;
+              let subjectType = null;
+
+              if (payload.issue) {
+                number = payload.issue.number;
+                contentId = payload.issue.id;
+                contentUrl = payload.issue.url;
+                subjectType = 'Issue';
+              } else if (payload.pull_request) {
+                number = payload.pull_request.number;
+                contentId = payload.pull_request.id;
+                contentUrl = payload.pull_request.url;
+                subjectType = 'PullRequest';
+              } else {
+                console.log('No issue or pull_request in payload — nothing to do.');
+                return;
+              }
+
+              const project = await findOrCreateProject(PROJECT_NAME);
+              const columnsMap = await ensureColumns(project.id);
+
+              // Find or create a card in Backlog
+              let cardEntry = await findCardForContent(columnsMap, contentUrl, contentId);
+              if (!cardEntry) {
+                const backlogCol = columnsMap[COLUMN_NAMES.backlog] || columnsMap['Backlog'];
+                if (!backlogCol) throw new Error('Backlog column missing');
+                const created = await octokit.rest.projects.createCard({ column_id: backlogCol.id, content_id: contentId, content_type: subjectType });
+                cardEntry = { card: created.data, column: backlogCol };
+                console.log(`Created card in Backlog for ${subjectType} #${number}`);
+              }
+
+              // Decide where to move based on event
+              let targetColumnName = null;
+              const ev = process.env.GITHUB_EVENT_NAME;
+              const action = payload.action;
+
+              if (ev === 'issues') {
+                if (action === 'assigned') targetColumnName = COLUMN_NAMES.in_progress;
+                else if (action === 'labeled') {
+                  const labelName = payload.label && payload.label.name;
+                  if (labelName && LABEL_TO_COLUMN[labelName]) targetColumnName = LABEL_TO_COLUMN[labelName];
+                } else if (action === 'opened') {
+                  const labels = (payload.issue.labels || []).map(l => typeof l === 'string' ? l : l.name);
+                  for (const l of labels) { if (LABEL_TO_COLUMN[l]) { targetColumnName = LABEL_TO_COLUMN[l]; break; } }
+                } else if (action === 'closed') {
+                  targetColumnName = COLUMN_NAMES.done;
+                }
+              } else if (ev === 'pull_request') {
+                if (action === 'opened') targetColumnName = COLUMN_NAMES.review;
+                else if (action === 'closed') {
+                  if (payload.pull_request.merged) targetColumnName = COLUMN_NAMES.done;
+                } else if (action === 'labeled') {
+                  const labelName = payload.label && payload.label.name;
+                  if (labelName && LABEL_TO_COLUMN[labelName]) targetColumnName = LABEL_TO_COLUMN[labelName];
+                }
+              }
+
+              if (targetColumnName) {
+                const targetCol = columnsMap[targetColumnName] || columnsMap[targetColumnName];
+                if (!targetCol) throw new Error('Target column not found: ' + targetColumnName);
+                if (cardEntry.column && cardEntry.column.id === targetCol.id) {
+                  console.log(`Card already in column ${targetColumnName}`);
+                } else {
+                  await moveCard(cardEntry.card.id, targetCol.id);
+                  console.log(`Moved card for ${subjectType} #${number} to ${targetColumnName}`);
+                }
+              } else {
+                console.log('No target column determined for this event — no move performed.');
+              }
+
+            } catch (err) {
+              console.error('Error in project automation:', err);
+              process.exit(1);
             }
+          })();
+          EOF
+
+          node project-automation.js
